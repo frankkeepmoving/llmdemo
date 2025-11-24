@@ -1,32 +1,67 @@
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
-    TrainingArguments,
     Trainer,
-    DataCollatorForLanguageModeling
+    TrainingArguments,
+    DataCollatorForLanguageModeling,
+    set_seed
 )
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from datasets import load_dataset
+import deepspeed
+import os
 import torch
- 
-# 配置
-MODEL_NAME = "/data/models/qwen2.5-7b"
+import torch.distributed as dist
+from datetime import datetime
+
+from transformers import BitsAndBytesConfig
+
+# Configuration
+MODEL_NAME = "/data/models/qwen2.5-14b"
 DATA_PATH = "data/specialized_alpaca.json"
 OUTPUT_DIR = "output"
- 
-# 1. 加载模型和tokenizer
+
+# Initialize distributed environment
+local_rank = int(os.getenv('LOCAL_RANK', 0))
+world_size = int(os.getenv('WORLD_SIZE', 1))
+torch.cuda.set_device(local_rank)
+deepspeed.init_distributed()
+set_seed(42)
+
+if local_rank == 0:
+    print(f"Starting training at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+quantization_config = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_compute_dtype=torch.float16, # Or bfloat16 if supported and preferred
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_use_double_quant=True,
+)
+
+# 1. Load model with 4-bit quantization
 model = AutoModelForCausalLM.from_pretrained(
     MODEL_NAME,
-    device_map="auto",
     torch_dtype=torch.float16,
-    trust_remote_code=True
+    quantization_config=quantization_config,
+    trust_remote_code=True,
+    device_map={"": local_rank},
+    low_cpu_mem_usage=True,
+    use_cache=False
 )
+
+# Prepare model for k-bit training and gradient checkpointing
+model = prepare_model_for_kbit_training(model)
+model.gradient_checkpointing_enable()
+
+for n, p in model.named_parameters():
+    if p.dtype != torch.float16:
+        p.data = p.data.to(torch.float16)
+
 tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
 tokenizer.pad_token = tokenizer.eos_token
- 
-# 2. 准备数据
+
+# 2. Prepare data
 def preprocess_function(examples):
-    # 构建完整文本
     texts = []
     for instruction, input_text, output in zip(
         examples["instruction"],
@@ -39,78 +74,95 @@ def preprocess_function(examples):
             text = f"Instruction: {instruction}\nResponse: {output}"
         texts.append(text)
     
-    # 对完整文本进行tokenize
     tokenized = tokenizer(
         texts,
         truncation=True,
-        max_length=256,
+        max_length=512,  # Increased from 256 for better context
         padding="max_length",
         return_tensors="pt"
     )
-    
-    # 创建labels（与input_ids相同）
     tokenized["labels"] = tokenized["input_ids"].clone()
     return tokenized
- 
-# 加载并预处理数据
+
 dataset = load_dataset("json", data_files=DATA_PATH, split="train")
 dataset = dataset.map(
     preprocess_function,
     batched=True,
     remove_columns=["instruction", "input", "output"]
 )
- 
-# 3. 极简LoRA配置
+
+# 3. LoRA Configuration optimized for 14B model
 peft_config = LoraConfig(
-    r=8,
-    lora_alpha=16,
-    target_modules=["q_proj", "v_proj"],
-    lora_dropout=0.05,
+    r=16, 
+    lora_alpha=32, 
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "down_proj", "up_proj"], 
+    lora_dropout=0.1,
     task_type="CAUSAL_LM",
-    inference_mode=False
+    use_rslora=True,
+    bias="lora_only"
 )
+
 model = get_peft_model(model, peft_config)
- 
-# 4. 训练参数
+
+# Print trainable parameters
+if local_rank == 0:
+    model.print_trainable_parameters()
+
+# 4. Training Arguments optimized for multi-node training
 training_args = TrainingArguments(
     output_dir=OUTPUT_DIR,
-    logging_dir="logs",
-    report_to=["tensorboard"],
-    per_device_train_batch_size=2,
-    gradient_accumulation_steps=1,
-    learning_rate=5e-5,
-    max_steps=10,
-    logging_steps=1,
-    save_steps=5,
+    per_device_train_batch_size=1, 
+    gradient_accumulation_steps=4,
+    learning_rate=2e-5,
+    num_train_epochs=3,
+    weight_decay=0.005,
     fp16=True,
+    logging_steps=2,
+    save_steps=100,
+    save_total_limit=2,
+    ddp_find_unused_parameters=False,
+    logging_dir="logs",
+    report_to="tensorboard",
+    deepspeed="ds_config.json",
+    warmup_steps=200,
+    gradient_checkpointing=True,
+    max_grad_norm=0.5,
     optim="adamw_torch",
-    remove_unused_columns=True
+    lr_scheduler_type="cosine",
+    remove_unused_columns=False,
+    label_names=["input_ids", "attention_mask", "labels"],
+    dataloader_pin_memory=True,
+    dataloader_num_workers=4,
+    group_by_length=True,
 )
- 
-# 5. 数据收集器
+
+# 5. Data Collator
 data_collator = DataCollatorForLanguageModeling(
     tokenizer=tokenizer,
+    pad_to_multiple_of=8,
+    return_tensors="pt",
     mlm=False
 )
- 
-# 6. 创建Trainer
+
+# 6. Create Trainer
 trainer = Trainer(
     model=model,
     args=training_args,
     train_dataset=dataset,
     data_collator=data_collator
 )
- 
-# 7. 开始训练
-print("开始训练...")
+
+# 7. Start training
+if local_rank == 0:
+    print("Starting training...")
 trainer.train()
- 
-# 8. 保存适配器
-model.save_pretrained(f"{OUTPUT_DIR}/final_adapter")
- 
-# 9. 测试推理
-print("\n测试推理...")
-test_prompt = "Instruction: 用简单的话解释机器学习\nResponse:"
-inputs = tokenizer(test_prompt, return_tensors="pt").to(model.device)
-outputs = model.generate(**inputs, max_new_tokens=50)
-print(tokenizer.decode(outputs[0], skip_special_tokens=True))
+
+# 8. Save adapter
+if local_rank == 0:
+    adapter_path = f"{OUTPUT_DIR}/final_adapter"
+
+    trainer.save_model(adapter_path) 
+    tokenizer.save_pretrained(adapter_path)
+    print(f"Adapter saved to: {adapter_path}")
+
+dist.destroy_process_group()
