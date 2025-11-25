@@ -53,7 +53,7 @@ echo "============================"
 deepspeed --hostfile=hostfile \
     --master_addr="$MASTER_ADDR" \
     --master_port="$MASTER_PORT" \
-    --num_nodes=3 \
+    --num_nodes=4 \
     --num_gpus=1 \
     scripts/fast-finetune.py
 

@@ -57,7 +57,14 @@ for n, p in model.named_parameters():
     if p.dtype != torch.float16:
         p.data = p.data.to(torch.float16)
 
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
+# tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
+tokenizer = AutoTokenizer.from_pretrained(
+    MODEL_NAME,
+    trust_remote_code=True,
+    use_fast=False,
+    config=f"{MODEL_NAME}/tokenizer_config.json"
+)
+
 tokenizer.pad_token = tokenizer.eos_token
 
 # 2. Prepare data

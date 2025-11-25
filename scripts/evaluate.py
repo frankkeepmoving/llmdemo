@@ -12,7 +12,9 @@ base_model = AutoModelForCausalLM.from_pretrained(
 )
 tokenizer = AutoTokenizer.from_pretrained(
     "/data/models/qwen2.5-14b",
-    trust_remote_code=True
+    trust_remote_code=True,
+    use_fast=False,
+    config=f"/data/models/qwen2.5-14b/tokenizer_config.json"
 )
 orig_pipe = pipeline("text-generation", model=base_model, tokenizer=tokenizer)
 
